@@ -22,6 +22,59 @@ iceberg/       →  /Users/mattias.johansson/code/iceberg   (Java reference, rea
 
 Both iceberg-rust and datafusion already have branch `add-table-maintenance-primitives` checked out.
 
+**Important:** The DataFusion changes use local path dependencies to `~/code/iceberg-rust` and are a local prototype, not upstream-mergeable. This is intentional.
+
+---
+
+## Task 0 — Expose `pub(crate)` APIs needed by `iceberg-actions`
+
+Several iceberg-rust APIs are `pub(crate)` today but must be public for `iceberg-actions` to use them.
+
+**Files:**
+- Modify: `iceberg-rust/crates/iceberg/src/spec/table_metadata.rs`
+- Modify: `iceberg-rust/crates/iceberg/src/spec/manifest/mod.rs`
+
+**Step 1: Add `refs()` accessor to `TableMetadata`**
+
+In `iceberg-rust/crates/iceberg/src/spec/table_metadata.rs`, the `refs` field is `pub(crate)`. Add a public accessor alongside the existing accessors (near line 300):
+
+```rust
+/// Returns the snapshot references (branches and tags).
+#[inline]
+pub fn refs(&self) -> &HashMap<String, SnapshotReference> {
+    &self.refs
+}
+```
+
+**Step 2: Make `Manifest::try_from_avro_bytes` public**
+
+In `iceberg-rust/crates/iceberg/src/spec/manifest/mod.rs`, line 48, change:
+
+```rust
+pub(crate) fn try_from_avro_bytes(bs: &[u8]) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
+```
+
+to:
+
+```rust
+pub fn try_from_avro_bytes(bs: &[u8]) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
+```
+
+**Step 3: Run tests**
+
+```bash
+cd /Users/mattias.johansson/code/iceberg-rust
+cargo test -p iceberg --lib
+cargo clippy -p iceberg --all-targets -- -D warnings
+```
+
+**Step 4: Commit**
+
+```bash
+git add crates/iceberg/src/spec/
+git commit -m "feat(iceberg): expose refs() accessor and Manifest::try_from_avro_bytes as public"
+```
+
 ---
 
 ## Task 1 — Add `FileIO::list()` to iceberg-rust core
@@ -520,6 +573,112 @@ git commit -m "feat: add iceberg-actions crate skeleton"
 
 ---
 
+## Task 3.5 — Shared test helpers for `iceberg-actions`
+
+All four action test files need the same catalog/table/append scaffolding. Create it once.
+
+**Files:**
+- Create: `iceberg-rust/crates/actions/tests/common/mod.rs`
+
+**Step 1: Create shared helpers**
+
+```rust
+// iceberg-rust/crates/actions/tests/common/mod.rs
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use iceberg::catalog::memory::MemoryCatalogBuilder;
+use iceberg::catalog::{Catalog, CatalogBuilder, TableCreation};
+use iceberg::spec::*;
+use iceberg::transaction::{Transaction, ApplyTransactionAction};
+use iceberg::{NamespaceIdent, TableIdent};
+
+/// Test context: a MemoryCatalog with one table.
+pub struct TestContext {
+    pub catalog: Arc<dyn Catalog>,
+    pub table_ident: TableIdent,
+}
+
+impl TestContext {
+    /// Create a fresh catalog + namespace + table named `{prefix}_table`.
+    pub async fn new(prefix: &str) -> Self {
+        let catalog: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(format!("{prefix}_catalog"), HashMap::new())
+                .await
+                .unwrap(),
+        );
+
+        let ns = NamespaceIdent::new(format!("{prefix}_ns"));
+        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+
+        let schema = Schema::builder()
+            .with_fields([
+                Arc::new(NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))),
+                Arc::new(NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String))),
+            ])
+            .build()
+            .unwrap();
+
+        let creation = TableCreation::builder()
+            .name(format!("{prefix}_table"))
+            .schema(schema)
+            .build();
+        catalog.create_table(&ns, creation).await.unwrap();
+
+        let table_ident = TableIdent::new(ns, format!("{prefix}_table"));
+        Self { catalog, table_ident }
+    }
+
+    pub async fn load_table(&self) -> iceberg::table::Table {
+        self.catalog.load_table(&self.table_ident).await.unwrap()
+    }
+
+    /// Append a tiny data file and commit, creating a new snapshot.
+    pub async fn append_data_file(&self) {
+        let table = self.load_table().await;
+        let file_path = format!(
+            "{}/data/{}.parquet",
+            table.metadata().location(),
+            uuid::Uuid::now_v7()
+        );
+
+        // Write minimal bytes to FileIO
+        table.file_io().new_output(&file_path).unwrap()
+            .write(bytes::Bytes::from("fake-parquet-data"))
+            .await.unwrap();
+
+        let data_file = DataFile::builder()
+            .content(DataContentType::Data)
+            .file_path(file_path)
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(17)
+            .record_count(1)
+            .build()
+            .unwrap();
+
+        let tx = Transaction::new(&table);
+        let action = tx.fast_append().add_data_files(vec![data_file]);
+        let tx = action.apply(tx).unwrap();
+        tx.commit(self.catalog.as_ref()).await.unwrap();
+    }
+}
+```
+
+Note: The exact `DataFile::builder()` API needs verification against the actual `DataFileBuilder` in
+`crates/iceberg/src/spec/manifest/data_file.rs`. Check field names and required vs optional fields.
+`fast_append()` returns `FastAppendAction` — verify the call chain with `transaction/mod.rs`.
+
+**Step 2: Commit**
+
+```bash
+git add crates/actions/tests/
+git commit -m "test(iceberg-actions): add shared test context helpers"
+```
+
+---
+
 ## Task 4 — Implement `ExpireSnapshots`
 
 The simplest of the four actions. Uses `TableUpdate::RemoveSnapshots` (already in iceberg-rust) plus file deletion via `FileIO`.
@@ -676,12 +835,17 @@ impl<'a> ExpireSnapshots<'a> {
         let metadata = self.table.metadata();
         let mut retained = HashSet::new();
 
-        // All snapshots referenced by any branch or tag
+        // Spec 5-step retention process:
+        // Step 1: start empty
+        // Step 2: remove refs where referenced snapshot is older than max-ref-age-ms
+        //   (skipped in first iteration — would need per-ref age checking)
+        // Step 3: add all snapshots still referenced by branches and tags
         for snapshot_ref in metadata.refs().values() {
             retained.insert(snapshot_ref.snapshot_id);
         }
 
-        // Ancestors of the main branch up to retain_last
+        // Step 4: for each branch, add ancestors up to retain_last
+        // (simplified: only handles main branch; full impl should iterate all branches)
         if let Some(current) = metadata.current_snapshot() {
             let mut count = 0;
             let mut snap_id = Some(current.snapshot_id());
@@ -823,23 +987,18 @@ Key tests to port (map each Java test method to a Rust `#[tokio::test]`):
 ```rust
 // iceberg-rust/crates/actions/tests/expire_snapshots_test.rs
 
-use iceberg::catalog::memory::MemoryCatalogBuilder;
-use iceberg::catalog::{Catalog, CatalogBuilder, CreateTableRequest};
+mod common;
+use common::*;
 use iceberg_actions::ExpireSnapshots;
-// ... other imports
-
-/// Helper: create a test table with N snapshots by appending empty batches.
-async fn table_with_snapshots(catalog: &dyn Catalog, n: usize) -> iceberg::table::Table {
-    todo!()
-}
 
 #[tokio::test]
 async fn test_expire_snapshots_empty_table() {
     // Java: testExpireSnapshotsEmptyTable
     // Table with no snapshots — expire should succeed and return all-zero counts.
-    let catalog = MemoryCatalogBuilder::default().build().await.unwrap();
-    // create table, call ExpireSnapshots::new(), execute() → assert result counts all zero
-    todo!()
+    let ctx = TestContext::new("expire_empty").await;
+    let table = ctx.catalog.load_table(&ctx.table_ident).await.unwrap();
+    let result = ExpireSnapshots::new(&table, ctx.catalog.as_ref()).execute().await.unwrap();
+    assert_eq!(result.deleted_data_files_count, 0);
 }
 
 #[tokio::test]
@@ -1255,20 +1414,18 @@ impl<'a, R: FileRewriter> RewriteDataFiles<'a, R> {
                     result.added_data_files_count += new_files.len() as u32;
                     result.rewritten_bytes_count += old_bytes;
 
-                    // Build RewriteFilesAction and commit
-                    let mut action = self.table.new_transaction()
-                        .rewrite_files()
+                    // Build RewriteFilesAction and commit via Transaction
+                    let mut rewrite = RewriteFilesAction::new()
                         .delete_files(old_files)
                         .add_files(new_files)
                         .validate_from_snapshot(starting_snapshot_id);
 
                     if self.use_starting_sequence_number {
-                        action = action.data_sequence_number(starting_seq_num);
+                        rewrite = rewrite.data_sequence_number(starting_seq_num);
                     }
 
-                    action.apply(self.table.new_transaction())?
-                        .commit(self.catalog)
-                        .await?;
+                    let tx = rewrite.apply(Transaction::new(self.table))?;
+                    tx.commit(self.catalog).await?;
                 }
                 Err(_) if self.partial_progress => {
                     result.failed_data_files_count += old_files.len() as u32;
@@ -1352,7 +1509,7 @@ impl<'a, R: FileRewriter> RewriteDataFiles<'a, R> {
 }
 ```
 
-Note: `self.table.new_transaction()` — check if `Table` has a `new_transaction()` method or if the pattern is `Transaction::new(&table)`. Look at how existing code uses it.
+Note: Transactions are created via `Transaction::new(&table)`. Actions are applied via `action.apply(tx)?` which returns the modified transaction. Then `tx.commit(&catalog).await?` commits.
 
 **Step 2: Tests (20, ported from Java)**
 
@@ -1570,9 +1727,28 @@ impl<'a> RemoveOrphanFiles<'a> {
             }
         }
 
-        // Also reference the current metadata file and any tracked previous metadata
+        // Current metadata file
         if let Some(loc) = self.table.metadata_location() {
             referenced.insert(loc.to_string());
+        }
+
+        // Metadata log (previous metadata.json files tracked by the table)
+        for log_entry in metadata.metadata_log() {
+            referenced.insert(log_entry.metadata_file.clone());
+        }
+
+        // Statistics files (Puffin format)
+        for stats_file in metadata.statistics_iter() {
+            referenced.insert(stats_file.blob_metadata.first()
+                .map(|b| b.fields.get("file-path").cloned().unwrap_or_default())
+                .unwrap_or_default());
+            // Note: check the actual StatisticsFile struct for the file path field
+            // The exact accessor may differ — verify at implementation time
+        }
+
+        // Partition statistics files
+        for part_stats in metadata.partition_statistics_iter() {
+            referenced.insert(part_stats.statistics_path.clone());
         }
 
         Ok(referenced)
@@ -1580,8 +1756,9 @@ impl<'a> RemoveOrphanFiles<'a> {
 }
 ```
 
-**Known limitation to document in README:**
-`FileIO::list()` does not return file modification timestamps in the current implementation. The Java `older_than` parameter uses mtime to avoid deleting in-progress files. For now, the Rust implementation collects ALL unreferenced files (no age filter). Document this in `docs/source/user-guide/iceberg-maintenance.md` and add a `TODO` comment in the code.
+**Known limitations to document in README:**
+1. `FileIO::list()` does not return file modification timestamps. The `older_than` parameter is present in the API for forward compatibility but mtime-based filtering is not implemented. All unreferenced files are treated as orphan candidates. **Safety recommendation:** use `dry_run(true)` first to inspect candidates before deletion.
+2. The statistics file path extraction above is approximate — verify the exact `StatisticsFile` struct accessor at implementation time.
 
 **Step 2: Tests (17, ported from Java)**
 
@@ -1832,9 +2009,9 @@ Verify with: `ls /Users/mattias.johansson/code/` to confirm `iceberg-rust` and `
 
 use datafusion::execution::context::SessionContext;
 use iceberg::catalog::memory::MemoryCatalogBuilder;
-use iceberg::catalog::{Catalog, CatalogBuilder};
-use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
-use iceberg::transaction::Transaction;
+use iceberg::catalog::{Catalog, CatalogBuilder, TableCreation};
+use iceberg::spec::{NestedField, PrimitiveType, Schema, Type, DataFile, DataFileFormat, DataContentType};
+use iceberg::transaction::{Transaction, ApplyTransactionAction};
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_actions::{ExpireSnapshots, RemoveOrphanFiles, RewriteDataFiles, RewriteManifests};
 use iceberg_datafusion::DataFusionFileRewriter;
@@ -1842,8 +2019,11 @@ use std::sync::Arc;
 
 /// Build a test catalog with a simple table (id: int, name: string).
 async fn setup_catalog_and_table() -> (Arc<dyn Catalog>, TableIdent) {
-    let catalog = Arc::new(
-        MemoryCatalogBuilder::default().build().await.unwrap(),
+    let catalog: Arc<dyn Catalog> = Arc::new(
+        MemoryCatalogBuilder::default()
+            .load("test_catalog", std::collections::HashMap::new())
+            .await
+            .unwrap(),
     );
 
     let ns = NamespaceIdent::new("test_ns".to_string());
@@ -1857,20 +2037,74 @@ async fn setup_catalog_and_table() -> (Arc<dyn Catalog>, TableIdent) {
         .build()
         .unwrap();
 
+    let creation = TableCreation::builder()
+        .name("test_table".to_string())
+        .schema(schema)
+        .build();
+    catalog.create_table(&ns, creation).await.unwrap();
+
     let ident = TableIdent::new(ns, "test_table".to_string());
-    catalog.create_table(&ident, schema).await.unwrap();
     (catalog, ident)
 }
 
-/// Append a small batch to the table, creating a new snapshot each time.
+/// Append a small data file to the table via FastAppendAction, creating a new snapshot.
 async fn append_batch(catalog: &Arc<dyn Catalog>, ident: &TableIdent, batch_id: i32) {
-    use arrow::array::{Int32Array, StringArray};
-    use arrow::record_batch::RecordBatch;
-    use iceberg_datafusion::IcebergTableProvider;
+    // 1. Load table
+    let table = catalog.load_table(ident).await.unwrap();
 
-    // Use DataFusion write path to append a small RecordBatch
-    // (see iceberg-datafusion IcebergWriteExec for the pattern)
-    todo!("append a RecordBatch with a few rows via DataFusion write path")
+    // 2. Write a parquet file to FileIO
+    //    (In a real setup, use DataFusion's IcebergWriteExec.
+    //     For this test, write a minimal parquet file directly and
+    //     construct a DataFile referencing it.)
+    let file_path = format!("{}/data/batch-{batch_id}.parquet", table.metadata().location());
+    let file_io = table.file_io();
+
+    // Write minimal parquet content via arrow + parquet crate
+    // (exact code depends on arrow/parquet crate versions in the workspace)
+    use arrow::array::{Int32Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use arrow::record_batch::RecordBatch;
+
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        arrow_schema,
+        vec![
+            Arc::new(Int32Array::from(vec![batch_id * 10, batch_id * 10 + 1])),
+            Arc::new(StringArray::from(vec![format!("row_{batch_id}_0"), format!("row_{batch_id}_1")])),
+        ],
+    ).unwrap();
+
+    // Write to parquet via parquet crate's ArrowWriter
+    let mut buf = Vec::new();
+    {
+        use parquet::arrow::ArrowWriter;
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    file_io.new_output(&file_path).unwrap()
+        .write(bytes::Bytes::from(buf.clone()))
+        .await
+        .unwrap();
+
+    // 3. Build DataFile metadata
+    let data_file = DataFile::builder()
+        .content(DataContentType::Data)
+        .file_path(file_path)
+        .file_format(DataFileFormat::Parquet)
+        .file_size_in_bytes(buf.len() as u64)
+        .record_count(2)
+        .build()
+        .unwrap();
+
+    // 4. Commit via FastAppendAction
+    let tx = Transaction::new(&table);
+    let action = tx.fast_append().add_data_files(vec![data_file]);
+    let tx = action.apply(tx).unwrap();
+    tx.commit(catalog.as_ref()).await.unwrap();
 }
 
 #[tokio::test]
@@ -1962,6 +2196,61 @@ git commit -m "test: add iceberg maintenance integration test (MaintenanceSingle
 
 ---
 
+## Task 9.5 — Polaris smoke test (optional, `#[ignore]`)
+
+A skeleton test that connects to local Polaris via `iceberg-catalog-rest`, validating that the actions work against a real catalog. Tagged `#[ignore]` so it doesn't run in CI.
+
+**Files:**
+- Create: `iceberg-rust/crates/actions/tests/polaris_smoke_test.rs`
+- Modify: `iceberg-rust/crates/actions/Cargo.toml` (add `iceberg-catalog-rest` dev-dep)
+
+**Step 1: Add dev-dependency**
+
+```toml
+[dev-dependencies]
+iceberg-catalog-rest = { workspace = true }
+```
+
+**Step 2: Write the test**
+
+```rust
+// iceberg-rust/crates/actions/tests/polaris_smoke_test.rs
+
+//! Smoke test against local Polaris catalog at http://localhost:8181/api/catalog.
+//! Requires: CATALOG_NAME=funnel-transform-local-iceberg podman compose ...
+//! Run with: cargo test -p iceberg-actions --test polaris_smoke_test -- --ignored
+
+use std::collections::HashMap;
+
+#[tokio::test]
+#[ignore = "requires local Polaris running on port 8181"]
+async fn test_maintenance_against_polaris() {
+    // 1. Build REST catalog pointing at local Polaris
+    // let catalog = RestCatalogBuilder::default()
+    //     .load("polaris", HashMap::from([
+    //         ("uri".into(), "http://localhost:8181/api/catalog".into()),
+    //         ("warehouse".into(), "funnel-transform-local-iceberg".into()),
+    //         ("credential".into(), "root:s3cr3t".into()),
+    //     ]))
+    //     .await
+    //     .unwrap();
+
+    // 2. Load an existing table (or create a test one)
+    // 3. Run ExpireSnapshots, RewriteManifests, RemoveOrphanFiles
+    // 4. Assert no errors
+    todo!("implement after MemoryCatalog tests pass — validates REST catalog code path")
+}
+```
+
+**Step 3: Commit**
+
+```bash
+git add crates/actions/tests/polaris_smoke_test.rs crates/actions/Cargo.toml
+git commit -m "test(iceberg-actions): add skeleton Polaris smoke test (#[ignore])"
+```
+
+---
+
 ## Task 10 — README: maintenance guide + spec discrepancy doc
 
 **Files:**
@@ -1974,10 +2263,13 @@ git commit -m "test: add iceberg maintenance integration test (MaintenanceSingle
 3. **API reference** per operation (builder methods, result types)
 4. **Spec discrepancies** (copy from design doc Table §spec-discrepancies)
 5. **Known limitations**:
-   - `RemoveOrphanFiles` does not filter by file modification time (FileIO::list does not return mtime). Set `older_than` to now — all unreferenced files are candidates.
+   - `RemoveOrphanFiles` does not filter by file modification time (FileIO::list returns paths only, not timestamps). All unreferenced files are treated as orphan candidates. **Use `dry_run(true)` first.**
+   - `ExpireSnapshots` retention: per-branch `min-snapshots-to-keep` and `max-snapshot-age-ms` are applied only for the main branch in the first iteration. Non-main branches retain only their HEAD snapshot.
+   - `remove_dangling_deletes` on `RewriteDataFiles` is accepted as a parameter but not implemented (always treated as false).
    - Z-order and sort strategies for `RewriteDataFiles` are not implemented (bin-pack only).
    - `equal_schemes`/`equal_authorities` for multi-scheme storage not implemented.
    - Branch-aware rewrites (write to non-main branches) not implemented.
+   - DataFusion changes use local path deps to `~/code/iceberg-rust` and are not upstream-mergeable.
 6. **Testing against real Polaris**: how to run with `iceberg-catalog-rest` instead of `MemoryCatalog`
 
 **Step 1: Write the file**

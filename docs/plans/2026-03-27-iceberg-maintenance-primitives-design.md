@@ -1,8 +1,9 @@
 # Iceberg Table Maintenance Primitives — Design
 
 **Date:** 2026-03-27
-**Status:** Approved
-**Scope:** iceberg-rust (new `iceberg-actions` crate + core additions) + DataFusion (integration tests + docs)
+**Status:** Approved (revised 2026-03-27 after review)
+**Scope:** iceberg-rust (new `iceberg-actions` crate + core additions) + DataFusion (local-only e2e test + docs)
+**Note:** The DataFusion changes use local path dependencies to `~/code/iceberg-rust` and are not intended for upstream merge. They are a local prototype validating the iceberg-rust APIs.
 **Reference:** `MaintenanceSingle.scala` in the companion Spark repo; Java iceberg maintenance procedures
 
 ---
@@ -29,7 +30,9 @@ iceberg-rust/
 │   ├── transaction/
 │   │   ├── rewrite_files.rs          NEW: RewriteFilesAction (atomic file swap for compaction)
 │   │   └── rewrite_manifests.rs      NEW: RewriteManifestsAction (replace manifests in snapshot)
-│   └── spec/manifest/writer.rs       NEW: ManifestWriter (write Avro manifests)
+│   ├── spec/manifest/mod.rs          CHANGE: make Manifest::try_from_avro_bytes pub
+│   ├── spec/table_metadata.rs        CHANGE: add pub fn refs() accessor
+│   └── spec/manifest/writer.rs       EXISTING: ManifestWriter (already public)
 │
 ├── crates/actions/                   NEW CRATE: iceberg-actions
 │   └── src/
@@ -43,13 +46,15 @@ iceberg-rust/
     └── actions/
         └── datafusion_file_rewriter.rs  NEW: DataFusionFileRewriter impl FileRewriter
 
-datafusion/
-├── datafusion/core/tests/iceberg_maintenance/
-│   ├── mod.rs
-│   ├── expire_snapshots_test.rs      ~17 tests ported from Java
-│   ├── rewrite_manifests_test.rs     ~11 tests ported from Java
-│   ├── rewrite_data_files_test.rs    ~20 key tests ported from Java
-│   └── remove_orphan_files_test.rs   ~17 tests ported from Java
+iceberg-rust/crates/actions/tests/              Ported Java tests (unit/integration)
+│   ├── common/mod.rs                             Shared test helpers (catalog, table, append)
+│   ├── expire_snapshots_test.rs                  ~17 tests ported from Java
+│   ├── rewrite_manifests_test.rs                 ~11 tests ported from Java
+│   ├── rewrite_data_files_test.rs                ~20 key tests ported from Java
+│   └── remove_orphan_files_test.rs               ~17 tests ported from Java
+
+datafusion/                                       Local-only (path deps to iceberg-rust)
+├── datafusion/core/tests/iceberg_maintenance.rs  End-to-end test (MaintenanceSingle equivalent)
 └── docs/source/user-guide/iceberg-maintenance.md
 ```
 
@@ -110,10 +115,17 @@ pub struct ExpireSnapshotsResult {
 ```
 
 **Algorithm:**
-1. Compute retained snapshot IDs: all snapshots referenced by any branch/tag + `retain_last` most recent ancestors of main + any snapshot newer than `older_than`. Explicit `snapshot_ids` are always expired.
+1. Compute retained snapshot IDs following the spec's 5-step retention process:
+   a. Start with empty retained set
+   b. Remove refs (other than main) where referenced snapshot is older than `max-ref-age-ms`
+   c. Add all snapshots still referenced by branches and tags
+   d. For each branch, add ancestors up to `retain_last` (respecting per-branch `min-snapshots-to-keep` and `max-snapshot-age-ms` from table properties)
+   e. Any snapshot newer than `older_than` is also retained
+   f. Explicit `snapshot_ids` are always expired regardless
 2. Commit `TableUpdate::RemoveSnapshots` via catalog.
 3. Walk expired snapshot manifest lists → manifests → data/delete files. Build "live files" set from retained snapshots. Delete everything exclusively referenced by expired snapshots.
-4. If `clean_expired_metadata`: remove schemas and partition specs not referenced by any retained snapshot.
+4. Delete statistics files and partition statistics files associated only with expired snapshots (via `metadata.statistics_iter()` and `metadata.partition_statistics_iter()`).
+5. If `clean_expired_metadata`: remove schemas and partition specs not referenced by any retained snapshot.
 
 **Refuse to run if `gc.enabled=false`** (same as Java).
 
@@ -252,9 +264,18 @@ pub struct RemoveOrphanFilesResult {
 ```
 
 **Algorithm:**
-1. Walk all snapshots (including those tracked in metadata log) → all manifests → all data/delete files. Also collect manifest list paths and metadata file paths. Build "referenced files" set.
+1. Build the "referenced files" set from all metadata. This MUST include:
+   - All snapshot manifest list paths
+   - All manifest file paths from every snapshot's manifest list
+   - All data/delete file paths from every manifest entry
+   - Current metadata file path (`table.metadata_location()`)
+   - All metadata log entries (`metadata.metadata_log()`)
+   - All statistics files (`metadata.statistics_iter()`)
+   - All partition statistics files (`metadata.partition_statistics_iter()`)
 2. List all files under `location` via `FileIO::list()`.
 3. Delete (or collect for dry_run) files in storage but not in referenced set, older than `older_than`.
+
+**Known limitation (first iteration):** `FileIO::list()` returns only file paths, not modification times. The `older_than` parameter is documented in the API but mtime-based filtering is not implemented. All unreferenced files are treated as candidates. Users should set `older_than` conservatively or use `dry_run(true)` first.
 
 **Refuse to run if `gc.enabled=false`**.
 
@@ -266,11 +287,15 @@ pub struct RemoveOrphanFilesResult {
 
 OpenDAL already supports listing; this just exposes it through `FileIO`. Required for `RemoveOrphanFiles`.
 
-### 2. `ManifestWriter`
+### 2. `pub fn refs()` on `TableMetadata`
 
-Write Avro-encoded manifest files. Required for `RewriteManifests`. Mirrors `ManifestWriter` in the Java implementation.
+`refs` is currently `pub(crate)`. Add a public accessor. Required for `ExpireSnapshots` retention logic.
 
-### 3. `RewriteFilesAction` on `Transaction`
+### 3. Make `Manifest::try_from_avro_bytes` public
+
+Currently `pub(crate)`. Required by `iceberg-actions` to read manifest entries for expiry, compaction, and orphan detection.
+
+### 4. `RewriteFilesAction` on `Transaction`
 
 Corresponds to Java's `table.newRewrite()`. Atomically:
 - Validates that all files-to-delete are still present in the current snapshot (fails otherwise — no retry-and-reapply).
@@ -278,9 +303,11 @@ Corresponds to Java's `table.newRewrite()`. Atomically:
 - Adds new data files (with optional explicit data sequence number).
 - Commits as a `replace` operation.
 
-### 4. `RewriteManifestsAction` on `Transaction`
+### 5. `RewriteManifestsAction` on `Transaction`
 
 Creates a new snapshot whose manifest list replaces a set of old manifests with new merged ones. No data files change.
+
+Note: `ManifestWriter` (`ManifestWriterBuilder`) already exists as a public API in `iceberg::spec::manifest::writer`. No new writer needed.
 
 ---
 
@@ -300,10 +327,14 @@ These are differences between the Iceberg format spec and the Java reference imp
 
 ## Test Strategy
 
-Tests live in `datafusion/datafusion/core/tests/iceberg_maintenance/` and use:
-- **In-memory catalog** (`iceberg-datafusion`'s `MemoryCatalog`) — runs without external infra, same code path as Polaris
-- **DataFusionFileRewriter** for compaction tests
-- `#[tokio::test]` throughout; no `#[ignore]` needed for the main suite
+**Action-level tests** live in `iceberg-rust/crates/actions/tests/` (ported from Java). They use:
+- **In-memory catalog** (`MemoryCatalog` from `iceberg::catalog::memory`) — runs without external infra
+- **Shared test helpers** in `tests/common/mod.rs` for catalog/table/append setup
+- `#[tokio::test]` throughout
+
+**End-to-end test** lives in `datafusion/datafusion/core/tests/iceberg_maintenance.rs` (mirrors `MaintenanceSingle.scala`). Uses `DataFusionFileRewriter` for compaction.
+
+**Polaris smoke test** (optional, `#[ignore]`-tagged): `iceberg-rust/crates/actions/tests/polaris_smoke_test.rs` using `iceberg-catalog-rest` against local Polaris at `http://localhost:8181/api/catalog`.
 
 ### Test counts (ported from Java)
 
@@ -321,5 +352,6 @@ Tests live in `datafusion/datafusion/core/tests/iceberg_maintenance/` and use:
 - Z-order and sort strategies for `RewriteDataFiles` (bin-pack only)
 - `equal_schemes` / `equal_authorities` for `RemoveOrphanFiles` (document as not implemented)
 - Branch-aware rewrites (write to non-main branches)
-- Real Polaris integration test (add later as `#[ignore]`-tagged test)
+- `remove_dangling_deletes` logic for `RewriteDataFiles` (field present in API for forward compat, always treated as false)
+- mtime-based filtering in `RemoveOrphanFiles` (FileIO::list returns paths only, not timestamps — documented as known limitation)
 - Python bindings
