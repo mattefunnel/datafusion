@@ -63,3 +63,22 @@ strings.
 The DataFusion end-to-end test depends on `iceberg-actions` and `iceberg-datafusion`
 via local path references to `~/code/iceberg-rust`. This is a local prototype, not
 an upstream-mergeable change to DataFusion.
+
+## DataFusion integration: version mismatch with iceberg-datafusion
+
+The `iceberg-datafusion` crate (which provides `DataFusionFileRewriter`) depends on
+DataFusion 52.x, while the DataFusion main branch is at 53.x. This means
+`DataFusionFileRewriter` cannot be imported directly from `iceberg-datafusion` into
+tests or code that lives in the DataFusion 53.x tree — the two major versions of
+`datafusion` are treated as distinct crates by Cargo, causing type mismatches on
+shared traits like `SessionContext`.
+
+The end-to-end integration test works around this by defining an inline
+`ParquetFileRewriter` that implements the `FileRewriter` trait using only
+`iceberg` and `parquet` crates (no DataFusion dependency). This inline rewriter
+is functionally equivalent to `DataFusionFileRewriter` for the purpose of
+bin-pack compaction.
+
+**Impact:** Until `iceberg-datafusion` is updated to target DataFusion 53.x (or
+the version gap is otherwise resolved), consumers in the DataFusion repo must
+either use the inline rewriter pattern or implement `FileRewriter` themselves.
