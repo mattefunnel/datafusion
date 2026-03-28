@@ -182,6 +182,12 @@ serde_json = { workspace = true }
 sysinfo = "0.38.2"
 test-utils = { path = "../../test-utils" }
 tokio = { workspace = true, features = ["rt-multi-thread", "parking_lot", "fs"] }
+iceberg = { path = "../../../iceberg-rust/crates/iceberg" }
+iceberg-actions = { path = "../../../iceberg-rust/crates/actions" }
+# arrow/parquet versions matching iceberg-rust's deps (v57) for integration test compatibility
+arrow-array-iceberg = { package = "arrow-array", version = "57.1" }
+arrow-schema-iceberg = { package = "arrow-schema", version = "57.1" }
+parquet-iceberg = { package = "parquet", version = "57.1", features = ["async"] }
 
 [package.metadata.cargo-machete]
 ignored = ["datafusion-doc", "datafusion-macros", "dashmap"]
