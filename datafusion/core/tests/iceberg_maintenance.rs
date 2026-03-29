@@ -41,6 +41,7 @@ use arrow_array_iceberg::{Int64Array, RecordBatch, StringArray};
 use arrow_schema_iceberg::{DataType, Field, Schema as ArrowSchema};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt;
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::{DataFile, DataFileFormat, NestedField, PrimitiveType, Schema, Type};
@@ -59,7 +60,6 @@ use iceberg_actions::{
     RewriteManifests,
 };
 use parquet_iceberg::arrow::PARQUET_FIELD_ID_META_KEY;
-use parquet_iceberg::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet_iceberg::file::properties::WriterProperties;
 
 // ---------------------------------------------------------------------------
@@ -68,9 +68,8 @@ use parquet_iceberg::file::properties::WriterProperties;
 // depends on datafusion 52.x while this test lives in datafusion 53.x).
 // ---------------------------------------------------------------------------
 
-/// A [`FileRewriter`] that reads input parquet files through the table's
-/// `FileIO`, decodes record batches, and writes them back through the
-/// standard iceberg writer stack, producing compacted output files.
+/// A [`FileRewriter`] that reads input files through Iceberg's delete-aware
+/// `ArrowReaderBuilder` and writes them back through the iceberg writer stack.
 struct ParquetFileRewriter;
 
 #[async_trait]
@@ -80,7 +79,7 @@ impl FileRewriter for ParquetFileRewriter {
         table: &Table,
         group: RewriteFileGroup,
     ) -> iceberg::Result<Vec<DataFile>> {
-        if group.files.is_empty() {
+        if group.tasks.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -113,7 +112,6 @@ impl FileRewriter for ParquetFileRewriter {
         );
         let data_file_writer_builder = DataFileWriterBuilder::new(rolling_writer_builder);
 
-        // Use partition key from the group for correct output metadata
         let partition_key = group.partition_value.as_ref().map(|pv| {
             iceberg::spec::PartitionKey::new(
                 group.partition_spec.as_ref().clone(),
@@ -123,39 +121,15 @@ impl FileRewriter for ParquetFileRewriter {
         });
         let mut writer = data_file_writer_builder.build(partition_key).await?;
 
-        for data_file in &group.files {
-            let file_path = data_file.file_path();
-            let input_file = file_io.new_input(file_path)?;
-            let file_bytes = input_file.read().await.map_err(|e| {
-                iceberg::Error::new(
-                    iceberg::ErrorKind::Unexpected,
-                    format!("Failed to read input file {file_path}: {e}"),
-                )
-            })?;
+        // Read through Iceberg's delete-aware ArrowReader
+        let task_stream =
+            Box::pin(futures::stream::iter(group.tasks.into_iter().map(Ok)));
+        let arrow_reader = iceberg::arrow::ArrowReaderBuilder::new(file_io).build();
+        let mut record_batch_stream = arrow_reader.read(task_stream)?;
 
-            let reader_builder = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
-                .map_err(|e| {
-                    iceberg::Error::new(
-                        iceberg::ErrorKind::Unexpected,
-                        format!("Failed to create parquet reader for {file_path}: {e}"),
-                    )
-                })?;
-            let reader = reader_builder.build().map_err(|e| {
-                iceberg::Error::new(
-                    iceberg::ErrorKind::Unexpected,
-                    format!("Failed to build parquet reader for {file_path}: {e}"),
-                )
-            })?;
-
-            for batch_result in reader {
-                let batch = batch_result.map_err(|e| {
-                    iceberg::Error::new(
-                        iceberg::ErrorKind::Unexpected,
-                        format!("Failed to read record batch from {file_path}: {e}"),
-                    )
-                })?;
-                writer.write(batch).await?;
-            }
+        while let Some(batch_result) = record_batch_stream.next().await {
+            let batch = batch_result?;
+            writer.write(batch).await?;
         }
 
         writer.close().await
@@ -443,7 +417,11 @@ async fn test_iceberg_maintenance_end_to_end() {
         .await
         .expect("write orphan file");
 
+    // Set older_than far in the future so the just-created orphan file
+    // (whose mtime is "now") is old enough to be detected as an orphan.
+    let far_future_orphan = SystemTime::now() + Duration::from_secs(3600);
     let orphan_result = RemoveOrphanFiles::new(&table)
+        .older_than(far_future_orphan)
         .dry_run(true)
         .execute()
         .await
