@@ -43,9 +43,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::spec::{
-    DataFile, DataFileFormat, NestedField, PrimitiveType, Schema, Type,
-};
+use iceberg::spec::{DataFile, DataFileFormat, NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -57,10 +55,11 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_actions::{
-    ExpireSnapshots, FileRewriter, RemoveOrphanFiles, RewriteDataFiles, RewriteManifests,
+    ExpireSnapshots, FileRewriter, RemoveOrphanFiles, RewriteDataFiles, RewriteFileGroup,
+    RewriteManifests,
 };
-use parquet_iceberg::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet_iceberg::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet_iceberg::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet_iceberg::file::properties::WriterProperties;
 
 // ---------------------------------------------------------------------------
@@ -76,8 +75,12 @@ struct ParquetFileRewriter;
 
 #[async_trait]
 impl FileRewriter for ParquetFileRewriter {
-    async fn rewrite_files(&self, table: &Table, group: Vec<DataFile>) -> iceberg::Result<Vec<DataFile>> {
-        if group.is_empty() {
+    async fn rewrite(
+        &self,
+        table: &Table,
+        group: RewriteFileGroup,
+    ) -> iceberg::Result<Vec<DataFile>> {
+        if group.files.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -85,15 +88,12 @@ impl FileRewriter for ParquetFileRewriter {
         let schema = metadata.current_schema().clone();
         let file_io = table.file_io().clone();
 
-        let target_file_size = metadata
-            .table_properties()
-            .map(|p| p.write_target_file_size_bytes)
-            .unwrap_or(512 * 1024 * 1024);
+        let target_file_size = group.target_file_size_bytes;
 
         let parquet_writer_builder =
-            ParquetWriterBuilder::new(WriterProperties::default(), schema);
-        let location_generator =
-            DefaultLocationGenerator::new(metadata.clone()).map_err(|e| {
+            ParquetWriterBuilder::new(WriterProperties::default(), schema.clone());
+        let location_generator = DefaultLocationGenerator::new(metadata.clone())
+            .map_err(|e| {
                 iceberg::Error::new(
                     iceberg::ErrorKind::Unexpected,
                     format!("Failed to create location generator: {e}"),
@@ -106,15 +106,24 @@ impl FileRewriter for ParquetFileRewriter {
         );
         let rolling_writer_builder = RollingFileWriterBuilder::new(
             parquet_writer_builder,
-            target_file_size,
+            target_file_size as usize,
             file_io.clone(),
             location_generator,
             file_name_generator,
         );
         let data_file_writer_builder = DataFileWriterBuilder::new(rolling_writer_builder);
-        let mut writer = data_file_writer_builder.build(None).await?;
 
-        for data_file in &group {
+        // Use partition key from the group for correct output metadata
+        let partition_key = group.partition_value.as_ref().map(|pv| {
+            iceberg::spec::PartitionKey::new(
+                group.partition_spec.as_ref().clone(),
+                schema,
+                pv.clone(),
+            )
+        });
+        let mut writer = data_file_writer_builder.build(partition_key).await?;
+
+        for data_file in &group.files {
             let file_path = data_file.file_path();
             let input_file = file_io.new_input(file_path)?;
             let file_bytes = input_file.read().await.map_err(|e| {
@@ -124,8 +133,8 @@ impl FileRewriter for ParquetFileRewriter {
                 )
             })?;
 
-            let reader_builder =
-                ParquetRecordBatchReaderBuilder::try_new(file_bytes).map_err(|e| {
+            let reader_builder = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+                .map_err(|e| {
                     iceberg::Error::new(
                         iceberg::ErrorKind::Unexpected,
                         format!("Failed to create parquet reader for {file_path}: {e}"),
@@ -203,16 +212,17 @@ async fn write_and_commit_snapshot(
     let mut writer = dfwb.build(None).await.unwrap();
 
     // Create a small batch with a few rows unique to this snapshot.
-    let ids: Vec<i64> = (0..10)
-        .map(|i| (snapshot_idx * 10 + i) as i64)
-        .collect();
+    let ids: Vec<i64> = (0..10).map(|i| (snapshot_idx * 10 + i) as i64).collect();
     let data_strings: Vec<String> = ids.iter().map(|id| format!("row-{id}")).collect();
     let data_refs: Vec<&str> = data_strings.iter().map(|s| s.as_str()).collect();
 
-    let batch = RecordBatch::try_new(arrow_schema(), vec![
-        Arc::new(Int64Array::from(ids)),
-        Arc::new(StringArray::from(data_refs)),
-    ])
+    let batch = RecordBatch::try_new(
+        arrow_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(data_refs)),
+        ],
+    )
     .expect("create record batch");
 
     writer.write(batch).await.expect("write batch");
@@ -243,7 +253,10 @@ async fn test_iceberg_maintenance_end_to_end() {
             .with_storage_factory(Arc::new(LocalFsStorageFactory))
             .load(
                 "maintenance_test",
-                HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), warehouse_path.clone())]),
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_string(),
+                    warehouse_path.clone(),
+                )]),
             )
             .await
             .expect("create MemoryCatalog"),
@@ -259,7 +272,8 @@ async fn test_iceberg_maintenance_end_to_end() {
         .with_schema_id(0)
         .with_fields(vec![
             NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
-            NestedField::required(2, "data", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::required(2, "data", Type::Primitive(PrimitiveType::String))
+                .into(),
         ])
         .build()
         .expect("build schema");
@@ -282,7 +296,8 @@ async fn test_iceberg_maintenance_end_to_end() {
     // -- Step 1: Write 5 snapshots, each with a real parquet data file -----
 
     for i in 0..5 {
-        write_and_commit_snapshot(catalog.as_ref(), &table_ident, &warehouse_path, i).await;
+        write_and_commit_snapshot(catalog.as_ref(), &table_ident, &warehouse_path, i)
+            .await;
     }
 
     let table = catalog
@@ -349,12 +364,11 @@ async fn test_iceberg_maintenance_end_to_end() {
         .await
         .expect("load table after rewrite data files");
 
-    let rewrite_manifests_result =
-        RewriteManifests::new(&table, catalog.as_ref())
-            .target_size_bytes(u64::MAX) // treat all manifests as "small"
-            .execute()
-            .await
-            .expect("RewriteManifests should succeed");
+    let rewrite_manifests_result = RewriteManifests::new(&table, catalog.as_ref())
+        .target_size_bytes(u64::MAX) // treat all manifests as "small"
+        .execute()
+        .await
+        .expect("RewriteManifests should succeed");
 
     println!(
         "RewriteManifests: rewritten={}, added={}",
@@ -379,10 +393,7 @@ async fn test_iceberg_maintenance_end_to_end() {
         .expect("load table after rewrite manifests");
 
     let snapshot_count_before_expire = table.metadata().snapshots().count();
-    println!(
-        "Snapshots before expire: {}",
-        snapshot_count_before_expire
-    );
+    println!("Snapshots before expire: {}", snapshot_count_before_expire);
 
     let far_future = SystemTime::now() + Duration::from_secs(3600);
     let expire_result = ExpireSnapshots::new(&table, catalog.as_ref())
@@ -470,7 +481,10 @@ async fn test_iceberg_maintenance_end_to_end() {
         .expect("final table load");
 
     let current = table.metadata().current_snapshot();
-    assert!(current.is_some(), "table should still have a current snapshot");
+    assert!(
+        current.is_some(),
+        "table should still have a current snapshot"
+    );
 
     let manifest_list = current
         .unwrap()
